@@ -1,4 +1,16 @@
 services:
+  valkey:
+    image: valkey/valkey:8-alpine
+    container_name: speedboat-valkey
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   mock:
     build:
       context: ./backend
@@ -11,10 +23,15 @@ services:
       MOCK_LATENCY_MIN_MS: ${MOCK_LATENCY_MIN_MS:-50}
       MOCK_LATENCY_MAX_MS: ${MOCK_LATENCY_MAX_MS:-300}
       MOCK_PERSIST_PATH: ${MOCK_PERSIST_PATH:-}
+      VALKEY_URL: ${VALKEY_URL:-redis://valkey:6379}
+      RATE_LIMIT_RPM: ${RATE_LIMIT_RPM:-10}
     volumes:
       # Optional: uncomment to persist created keys / deployments across
       # restarts. Set MOCK_PERSIST_PATH=/data/state.json in your .env.
       - mock-data:/data
+    depends_on:
+      valkey:
+        condition: service_healthy
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:3001/healthz').read()"]

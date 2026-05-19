@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from auth import auth_middleware
-from routes import api_keys, chat, deployments, gpu_types, models, usage
+from routes import api_keys, chat, deployments, gpu_types, me, models, usage
 
 LATENCY_MIN_MS = int(os.getenv("MOCK_LATENCY_MIN_MS", "50"))
 LATENCY_MAX_MS = int(os.getenv("MOCK_LATENCY_MAX_MS", "300"))
@@ -111,3 +111,4 @@ app.include_router(api_keys.router)
 app.include_router(usage.router)
 app.include_router(gpu_types.router)
 app.include_router(deployments.router)
+app.include_router(me.router)

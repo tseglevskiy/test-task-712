@@ -67,4 +67,6 @@ async def auth_middleware(request: Request, call_next):
             "psk-<accesskey>-<secretkey>."
         )
 
+    # Make the validated token available to downstream middleware and handlers.
+    request.state.token = token
     return await call_next(request)

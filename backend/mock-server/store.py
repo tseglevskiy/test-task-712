@@ -103,5 +103,25 @@ class Store:
         with self._lock:
             return deepcopy(self._state["usage"]["daily"])
 
+    def get_api_key_by_token(self, token: str) -> dict | None:
+        """Reverse-map a full PSK token to its stored key record.
+
+        Token format: psk-{accesskey}-{secretkey}
+        Stored fields: prefix = "psk-{accesskey}-", last_four = secretkey[-4:]
+
+        Returns None if the token doesn't match any stored key (e.g. the test
+        fixture token psk-testkey-testsecret which is not in seed data).
+        """
+        parts = token.split("-", 2)  # ["psk", "accesskey", "secretkey"]
+        if len(parts) != 3 or parts[0] != "psk":
+            return None
+        prefix = f"psk-{parts[1]}-"
+        last_four = parts[2][-4:] if len(parts[2]) >= 4 else parts[2]
+        with self._lock:
+            for k in self._state["api_keys"]:
+                if k.get("prefix") == prefix and k.get("last_four") == last_four:
+                    return deepcopy(k)
+        return None
+
 
 store = Store()

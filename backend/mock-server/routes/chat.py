@@ -12,10 +12,11 @@ import time
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from rate_limit import consume_token
 from store import store
 
 router = APIRouter(prefix="/v1", tags=["chat"])
@@ -124,9 +125,82 @@ def _validate_model(model_id: str) -> None:
         )
 
 
+async def _update_spend(
+    token: str, model_id: str, prompt_tokens: int, completion_tokens: int
+) -> None:
+    """Compute cost for a completed inference call and write it to the store.
+
+    Silent no-op if the token doesn't map to a known key (e.g. the fixture
+    token psk-testkey-testsecret used in tests).
+
+    Note: read-compute-write is not atomic at the Store level. Under concurrent
+    requests from the same key, spend updates can race and slightly undercount.
+    Acceptable for a mock; production would use Redis INCRBYFLOAT or a Postgres
+    UPDATE ... SET spend = spend + $1.
+    """
+    models = store.models()
+    model_rec = next((m for m in models if m["id"] == model_id), None)
+    if not model_rec:
+        return
+    pricing = model_rec.get("pricing", {})
+    cost = (
+        prompt_tokens / 1_000_000 * pricing.get("input_per_mtok_usd", 0.0)
+        + completion_tokens / 1_000_000 * pricing.get("output_per_mtok_usd", 0.0)
+    )
+    if cost == 0.0:
+        return
+    key_rec = store.get_api_key_by_token(token)
+    if not key_rec:
+        return
+    current_spend = key_rec.get("spend_used_usd", 0.0)
+    store.update_api_key(key_rec["id"], {"spend_used_usd": round(current_spend + cost, 6)})
+
+
 @router.post("/chat/completions")
-async def chat_completions(req: ChatCompletionRequest):
+async def chat_completions(req: ChatCompletionRequest, request: Request):
     _validate_model(req.model)
+
+    token: str = getattr(request.state, "token", "")
+
+    # ── Rate limit check ─────────────────────────────────────────────────────
+    allowed, retry_after = consume_token(token)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+            detail={
+                "error": {
+                    "type": "rate_limit_exceeded",
+                    "code": 429,
+                    "message": (
+                        f"Rate limit exceeded. Retry after {retry_after} seconds."
+                    ),
+                }
+            },
+        )
+
+    # ── Spend cap check ───────────────────────────────────────────────────────
+    # Enforce on last known balance (accepted industry practice — see README tradeoffs).
+    # Only applies to keys with a spend_limit_usd set; unknown tokens are not blocked.
+    key_rec = store.get_api_key_by_token(token)
+    if key_rec:
+        limit = key_rec.get("spend_limit_usd")
+        used = key_rec.get("spend_used_usd", 0.0)
+        if limit is not None and used >= limit:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error": {
+                        "type": "spend_limit_exceeded",
+                        "code": 429,
+                        "message": (
+                            f"Monthly spend cap of ${limit:.6f} reached "
+                            f"(used: ${used:.6f}). "
+                            "Raise your spend limit or wait for the next billing period."
+                        ),
+                    }
+                },
+            )
 
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
@@ -135,6 +209,7 @@ async def chat_completions(req: ChatCompletionRequest):
 
     if not req.stream:
         completion_tokens = _approx_tokens(response_text)
+        await _update_spend(token, req.model, prompt_tokens, completion_tokens)
         return {
             "id": completion_id,
             "object": "chat.completion",
@@ -155,7 +230,7 @@ async def chat_completions(req: ChatCompletionRequest):
         }
 
     return StreamingResponse(
-        _stream(completion_id, created, req.model, response_text, prompt_tokens),
+        _stream(completion_id, created, req.model, response_text, prompt_tokens, token),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -170,6 +245,7 @@ async def _stream(
     model: str,
     text: str,
     prompt_tokens: int,
+    token: str = "",
 ):
     # Send role-only initial chunk, then word-ish chunks at realistic cadence,
     # then a final chunk with usage and finish_reason. Matches OpenAI's SSE
@@ -220,6 +296,9 @@ async def _stream(
     ) + "\n\n"
     yield final
     yield "data: [DONE]\n\n"
+    # Spend update happens after all chunks are delivered to the client.
+    # This is the standard approach: output token count is only known post-response.
+    await _update_spend(token, model, prompt_tokens, completion_tokens)
 
 
 def _tokenize_for_streaming(text: str) -> list[str]:
